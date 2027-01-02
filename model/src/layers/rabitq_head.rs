@@ -908,7 +908,8 @@ impl RabitqHead {
                             let hdata = head.data;
                             let hty = head.ty;
                             crate::pool::par_for_token(nt, &|ti| {
-                                let a = ti * ch;
+                                // ch is rounded up, so the last threads can start past the end (89 rows over 11)
+                                let a = (ti * ch).min(cand.len());
                                 let b = (a + ch).min(cand.len());
                                 let mut lbi = usize::MAX;
                                 let mut lbv = f32::NEG_INFINITY;
@@ -1011,7 +1012,14 @@ impl RabitqHead {
                     self.s1_surv_sum += s1_surv.len() as u64;
                     self.s2_surv_sum += s2_surv.len() as u64;
 
-                    let (chosen_idx, chosen_val, did_fallback) = if s2_surv.is_empty() {
+                    let (chosen_idx, chosen_val, did_fallback) = if !nx2.is_finite() {
+                        // a hidden state with a NaN or an infinity in it: every bound is NaN and screens nothing, so
+                        // the full head decides, as it does without the screen
+                        self.fallbacks += 1;
+                        self.exact_eval_sum += nv as u64;
+                        let (bi, bv, _) = eval_full();
+                        (bi, bv, true)
+                    } else if s2_surv.is_empty() {
                         self.exact_eval_sum += k0 as u64;
                         (best_idx, best_val, false)
                     } else if s2_surv.len() <= self.max_check {
@@ -1027,6 +1035,15 @@ impl RabitqHead {
                         self.exact_eval_sum += nv as u64;
                         let (bi, bv, _) = eval_full();
                         (bi, bv, true)
+                    };
+                    // no row chosen (every rescored logit a NaN): the full head's answer, never an id past the
+                    // vocabulary
+                    let (chosen_idx, chosen_val, did_fallback) = if chosen_idx >= nv {
+                        self.fallbacks += 1;
+                        let (bi, bv, _) = eval_full();
+                        (bi, bv, true)
+                    } else {
+                        (chosen_idx, chosen_val, did_fallback)
                     };
 
                     if self.audit {
@@ -1446,6 +1463,70 @@ mod tests {
             }
             assert_eq!(rq.audit_miss, 0, "exact mode (use_neon={use_neon}) had audit misses!");
             assert_eq!(rq.audit_ok, 8);
+        }
+    }
+
+    /// A hidden state that is not finite screens nothing (every bound is a NaN): the answer is the full head's, as it
+    /// is without the screen, and never an id past the vocabulary.
+    #[test]
+    fn a_hidden_state_that_is_not_finite_gets_the_full_heads_answer() {
+        let _g = crate::pool::one_caller();
+        let (rows, dm, rank) = (2048usize, 512usize, 128usize);
+        let rb = (dm / 32) * 34;
+        let mut data = vec![0u8; rows * rb];
+        for r in 0..rows {
+            let mut row = vec![0.0f32; dm];
+            for c in 0..dm {
+                row[c] = ((r as f32 * 0.017 + (c % 32) as f32 * 0.11).sin()) * 0.5
+                    + ((((r * 31 + c * 17) % 97) as f32 / 97.0) - 0.5) * 0.3;
+            }
+            quantize_row_q8_0(&row, &mut data[r * rb..(r + 1) * rb]);
+        }
+        let head = Mat { ty: 8, rows, cols: dm, data: &data };
+        for exact_mode in [false, true] {
+            let idx = RabitqHeadIndex::build(head, rank, None).expect("build RabitqHeadIndex");
+            let mut rq = RabitqHead {
+                idx,
+                z_thresh: 8.5,
+                exact_mode,
+                k0: 32,
+                max_check: 512,
+                audit: false,
+                use_neon: true,
+                calls: 0,
+                s1_surv_sum: 0,
+                s2_surv_sum: 0,
+                exact_eval_sum: 0,
+                fallbacks: 0,
+                audit_ok: 0,
+                audit_miss: 0,
+                audit_top10_hit: 0,
+                max_miss_diff: 0.0,
+                sum_perp_ratio: 0.0,
+                sum_est_abs_err: 0.0,
+                est_err_cnt: 0,
+            };
+            let mut xq = Q8::new(dm / QK);
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for at in [0usize, 77, dm - 1] {
+                    let mut x = vec![0.0f32; dm];
+                    for c in 0..dm {
+                        x[c] = ((c % 32) as f32 * 0.11).sin() * 1.2 + (((c * 7) % 53) as f32 / 53.0 - 0.5) * 0.4;
+                    }
+                    x[at] = bad;
+                    kops::q8k_quantize(&x, xq.view_mut());
+                    let mut full_lg = vec![0.0f32; rows];
+                    head.apply(xq.view(), &mut full_lg);
+                    let want = crate::ops::argmax(&full_lg) as u32;
+                    let (got, _) = rq.eval_argmax(&x, Some(xq.view()), head, rows);
+                    assert!(
+                        (got as usize) < rows,
+                        "exact={exact_mode} bad={bad} at={at}: token {got} is past the vocabulary"
+                    );
+                    assert_eq!(got, want, "exact={exact_mode} bad={bad} at={at}");
+                }
+            }
+            assert_eq!(rq.fallbacks, 9, "every such state goes to the full head");
         }
     }
 }

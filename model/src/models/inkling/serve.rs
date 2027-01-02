@@ -252,6 +252,9 @@ impl Serve for Engine {
                 break;
             }
             if fast_greedy {
+                // as in fwd: a mark whose window the ring is about to overwrite can't be gone back to any more
+                let m = &self.m;
+                self.marks.retain(|(p, _, _)| !m.ring_lost(*p, pos));
                 next_tok = Some(self.m.forward_argmax(t, pos as u32)?);
             } else if let Err(e) = self.fwd(&[t], pos as u32, Some(&mut last)) {
                 // the reply so far and t read again from a new connection; the reply goes on from there
